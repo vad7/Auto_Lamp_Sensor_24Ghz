@@ -80,7 +80,8 @@ size_t SimSerial::write(uint8_t b) {
 }
 
 const char* ledName(int led) {
-    static const char* NAMES[] = {"Off", "Red", "Green", "Blue", "CalLeave", "NoSensor", "SupplyFault", "StuckFlash"};
+    static const char* NAMES[] = {"Off", "Red", "Green", "Blue", "CalLeave", "NoSensor", "SupplyFault", "StuckFlash", "LdrDarkWait",
+                                  "LdrMaxWait"};
     return led >= 0 && led < (int)(sizeof(NAMES) / sizeof(NAMES[0])) ? NAMES[led] : "?";
 }
 
@@ -507,6 +508,8 @@ std::vector<uint8_t> SensorModel::execute(uint16_t cmd, const uint8_t* v, uint16
                 responseSpeed = val;
             } else if (word == 0x02 && val >= 5 && val <= 80 && val % 5 == 0) {
                 statusRateX10 = val;
+            } else if (word == 0x0C && val >= 5 && val <= 80 && val % 5 == 0) {
+                distanceRateX10 = val;
             } else {
                 status = 1;
                 simSay("датчик: 0x0070 неверно - слово 0x%02X = %u", word, val);
@@ -516,7 +519,7 @@ std::vector<uint8_t> SensorModel::execute(uint16_t cmd, const uint8_t* v, uint16
     case 0x0071:
         for (uint16_t i = 0; i + 2 <= n; i += 2) {
             const uint16_t word = get16(v + i);
-            put32(d, word == 0x05 ? farGate : word == 0x06 ? offDelayS : word == 0x02 ? statusRateX10 : word == 0x0C ? 5 :
+            put32(d, word == 0x05 ? farGate : word == 0x06 ? offDelayS : word == 0x02 ? statusRateX10 : word == 0x0C ? distanceRateX10 :
                      word == 0x0B ? responseSpeed : 0);
         }
         break;

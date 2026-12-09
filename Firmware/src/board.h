@@ -10,10 +10,12 @@
 #endif
 
 // Состояния индикатора: на RP2040-Zero - цвет WS2812B, на одноцветных платах ESP32 - свечение / мигание
-enum class Led : uint8_t { Off, Red, Green, Blue, CalLeave, NoSensor, SupplyFault, StuckFlash };   // CalLeave -
+enum class Led : uint8_t { Off, Red, Green, Blue, CalLeave, NoSensor, SupplyFault, StuckFlash, LdrDarkWait,
+                           LdrMaxWait };   // CalLeave -
     // пауза перед калибровкой (красный / зелёный), NoSensor - ошибка калибровки / нет связи с датчиком, SupplyFault -
     // обрыв D1, Blue - вспышки, StuckFlash - залипание датчика (белая вспышка LED_STUCK_FLASH_MS раз в
-    // LED_STUCK_PERIOD_MS)
+    // LED_STUCK_PERIOD_MS), LdrDarkWait / LdrMaxWait - калибровка фоторезистора: мигает синим (выключить свет) /
+    // белым (включить свет на максимум), по LED_BLINK_MS
 
 // Данные калибровки, хранятся во флеш-памяти МК. Не упакована: на Cortex-M0+ невыровненный доступ к uint32_t -
 // аварийная остановка; поля расставлены без выравнивающих пропусков.
@@ -45,6 +47,12 @@ struct Calib {
                                                          // (фоторезистор видит её), отсчёты АЦП
     uint16_t lightStandbyLevel[STANDBY_LEVEL_COUNT];     // калибровка: «темно» с дежуркой на уровне, отсчёты АЦП;
                                                          // 0 - не мерили
+    uint8_t  sensorStatusRateX10;   // датчик: частота отчёта состояния, Гц x 10 (табл. 2-2, слово 0x02; консоль rate)
+    uint8_t  sensorDistanceRateX10; // датчик: частота отчёта расстояния, Гц x 10 (табл. 2-2, слово 0x0C; консоль rate)
+    uint16_t lightMaxThreshold;     // ночник: свет в ванной на максимуме (без света ночника) - погасить, несмотря на
+                                    // присутствие, отсчёты АЦП; 0 - не калиброван, не проверять
+    uint16_t lightCobFullLevel;     // ночник: его собственный свет на фоторезисторе при 100 %, отсчёты АЦП; к порогу
+                                    // максимума - пропорционально яркости
 };
 
 // Пороги датчика заданы калибровкой (или консолью «G: T / H»): порог 0 не бывает (диапазон 10..95 дБ, программа HLK).
@@ -57,7 +65,9 @@ constexpr uint16_t CALIB_VERSION_NO_PWM = 6;    // прежняя версия: 
 constexpr uint16_t CALIB_VERSION_NO_STANDBY = 7;   // прежняя версия: структура до standbyLevel - переводится при загрузке
 constexpr uint16_t CALIB_VERSION_ONE_STANDBY = 8;  // прежняя версия: пороги дежурки одни на все уровни - при загрузке
                                                    // уровень и проценты дежурки остаются, пороги - заново от света
-constexpr uint16_t CALIB_VERSION = 9;       // менять при изменении Calib
+constexpr uint16_t CALIB_VERSION_NO_RATES = 9;     // прежняя версия: структура до sensorStatusRateX10 - переводится
+constexpr uint16_t CALIB_VERSION_NO_LIGHT_MAX = 10; // прежняя версия: структура до lightMaxThreshold - переводится
+constexpr uint16_t CALIB_VERSION = 11;      // менять при изменении Calib
 
 Stream*  boardConsoleOpen();                 // при включении: перемычка USB замкнута - индикатор (синий), поток
                                              // консоли; перемычки нет - nullptr

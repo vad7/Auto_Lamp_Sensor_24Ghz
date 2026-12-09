@@ -43,6 +43,7 @@ struct SensorModel {
     uint32_t offDelayS = 40;       // задержка «нет человека», с (второй датчик - 40)
     uint32_t responseSpeed = 5;    // скорость отклика: 5 - обычная (второй датчик), 10 - быстрая
     uint32_t statusRateX10 = 40;   // частота отчёта состояния, Гц x10 (второй датчик - 4,0 Гц); на кадры модели не влияет
+    uint32_t distanceRateX10 = 5;  // частота отчёта расстояния, Гц x10 (второй датчик - 0,5 Гц); на кадры не влияет
     bool     autoActive = false, autoDone = false;   // автокалибровка идёт / была
     uint64_t autoStartUs = 0, autoEndUs = 0;         // её начало и 100 %
     float    autoMaxDb[SENSOR_GATES];                // максимум энергии ворот за автокалибровку, дБ

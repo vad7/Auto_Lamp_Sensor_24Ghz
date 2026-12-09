@@ -19,6 +19,8 @@ constexpr uint8_t  STD_ENERGY_OFFSET = 6;  // смещение энергий в
 constexpr uint16_t PAR_FAR_GATE  = 0x05;   // слово «дальние ворота» (табл. 2-2)
 constexpr uint16_t PAR_OFF_DELAY = 0x06;   // слово «время без человека», с (табл. 2-2)
 constexpr uint16_t PAR_RESPONSE_SPEED = 0x0B;   // слово «скорость отклика» (табл. 2-2)
+constexpr uint16_t PAR_STATUS_RATE = 0x02;      // слово «частота отчёта состояния», Гц x 10 (табл. 2-2)
+constexpr uint16_t PAR_DISTANCE_RATE = 0x0C;    // слово «частота отчёта расстояния», Гц x 10 (табл. 2-2)
 
 static Stream* s_uart = nullptr;           // UART датчика
 static uint8_t s_buf[FRAME_MAX];           // собираемый кадр
@@ -233,8 +235,8 @@ bool ldSetStandardMode(bool standard) {
     return command(0x007A, v, sizeof(v));
 }
 
-bool ldWriteParams(uint8_t farGate, uint32_t offDelayS) {
-    uint8_t v[18];
+bool ldWriteParams(uint8_t farGate, uint32_t offDelayS, uint8_t statusRateX10, uint8_t distanceRateX10) {
+    uint8_t v[30];
     uint8_t len = 0;
     if (farGate) {   // 0 - дальние ворота не писать (заводские); пар «слово + значение» - любое число (инстр. п. 2.2.7)
         wr16(v, PAR_FAR_GATE);
@@ -245,7 +247,11 @@ bool ldWriteParams(uint8_t farGate, uint32_t offDelayS) {
     wr32(v + len + 2, offDelayS);
     wr16(v + len + 6, PAR_RESPONSE_SPEED);
     wr32(v + len + 8, SENSOR_RESPONSE_SPEED);
-    return command(0x0070, v, len + 12);
+    wr16(v + len + 12, PAR_STATUS_RATE);
+    wr32(v + len + 14, statusRateX10);
+    wr16(v + len + 18, PAR_DISTANCE_RATE);
+    wr32(v + len + 20, distanceRateX10);
+    return command(0x0070, v, len + 24);
 }
 
 bool ldWriteParam(uint16_t word, uint32_t value) {

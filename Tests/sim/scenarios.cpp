@@ -193,9 +193,51 @@ static void calibFromOld(uint16_t from) {
     CHECK(standbyFromLightOk(), "пороги дежурки: вкл %u, погасить %u, основной при ней %u", g_flash.standbyOnThreshold,
           g_flash.standbyOffThreshold[0], g_flash.lightThresholdStandby[0]);
     CHECK(sensorCalibrated(g_flash) && g_flash.farGate == 6, "калибровка датчика сохранилась");
+    CHECK(g_flash.sensorStatusRateX10 == SENSOR_STATUS_RATE_X10 &&
+          g_flash.sensorDistanceRateX10 == SENSOR_DISTANCE_RATE_X10, "частоты отчётов по умолчанию: %u / %u",
+          g_flash.sensorStatusRateX10, g_flash.sensorDistanceRateX10);
 }
 static void scCalibFromV7() { calibFromOld(CALIB_VERSION_NO_STANDBY); }
 static void scCalibFromV8() { calibFromOld(CALIB_VERSION_ONE_STANDBY); }
+
+// Флеш версии 9: частот отчётов нет (мусор) - по умолчанию, остальное, в том числе пороги дежурки, - как было.
+static void scCalibFromV9() {
+    presetCalib();
+    g_flash.version = CALIB_VERSION_NO_RATES;
+    g_flash.standbyLevel = 3;
+    g_flash.standbyOnThreshold = 777;
+    const size_t keep = offsetof(Calib, sensorStatusRateX10);
+    memset((uint8_t*)&g_flash + keep, 0xFF, sizeof(Calib) - keep);   // за старой структурой - мусор
+    setup();
+    runTo(5000);
+    CHECK(g_flash.version == CALIB_VERSION && g_saves == 1, "переведена в версию %u, записей %d", g_flash.version,
+          g_saves);
+    CHECK(g_flash.standbyLevel == 3 && g_flash.standbyOnThreshold == 777 && sensorCalibrated(g_flash),
+          "дежурка (sb %u, sbon %u) и калибровка сохранились", g_flash.standbyLevel, g_flash.standbyOnThreshold);
+    CHECK(g_flash.sensorStatusRateX10 == SENSOR_STATUS_RATE_X10 &&
+          g_flash.sensorDistanceRateX10 == SENSOR_DISTANCE_RATE_X10 && g_sensor.statusRateX10 == SENSOR_STATUS_RATE_X10 &&
+          g_sensor.distanceRateX10 == SENSOR_DISTANCE_RATE_X10, "частоты по умолчанию, в датчике %u / %u",
+          g_sensor.statusRateX10, g_sensor.distanceRateX10);
+}
+
+// Флеш версии 10: порога «свет на максимуме» нет (мусор) - выкл, частоты отчётов и остальное - как было.
+static void scCalibFromV10() {
+    presetCalib();
+    g_flash.version = CALIB_VERSION_NO_LIGHT_MAX;
+    g_flash.sensorStatusRateX10 = 60;
+    g_flash.sensorDistanceRateX10 = 20;
+    const size_t keep = offsetof(Calib, lightMaxThreshold);
+    memset((uint8_t*)&g_flash + keep, 0xFF, sizeof(Calib) - keep);   // за старой структурой - мусор
+    setup();
+    runTo(5000);
+    CHECK(g_flash.version == CALIB_VERSION && g_saves == 1, "переведена в версию %u, записей %d", g_flash.version,
+          g_saves);
+    CHECK(g_flash.lightMaxThreshold == 0 && g_flash.lightCobFullLevel == 0, "lightmax %u, cob %u - не калиброван",
+          g_flash.lightMaxThreshold, g_flash.lightCobFullLevel);
+    CHECK(g_flash.sensorStatusRateX10 == 60 && g_flash.sensorDistanceRateX10 == 20 && sensorCalibrated(g_flash) &&
+          g_flash.lightDarkLevel == 300, "частоты %u / %u и калибровка сохранились", g_flash.sensorStatusRateX10,
+          g_flash.sensorDistanceRateX10);
+}
 
 static void checkSensorIdle(const char* when) {   // датчик после работы с ним: как в обычной работе
     CHECK(!g_sensor.configMode && !g_sensor.standard && !g_sensor.uartOpen,
@@ -213,6 +255,9 @@ static void scBootDefault() {
           "ворота не тронуты (%u)", g_sensor.offDelayS, g_sensor.farGate);
     CHECK(g_sensor.responseSpeed == SENSOR_RESPONSE_SPEED, "скорость отклика датчика %u (ждали %u)",
           g_sensor.responseSpeed, SENSOR_RESPONSE_SPEED);
+    CHECK(g_sensor.statusRateX10 == SENSOR_STATUS_RATE_X10 && g_sensor.distanceRateX10 == SENSOR_DISTANCE_RATE_X10,
+          "частоты отчётов датчика %u / %u (ждали %u / %u, Гц x10)", g_sensor.statusRateX10, g_sensor.distanceRateX10,
+          SENSOR_STATUS_RATE_X10, SENSOR_DISTANCE_RATE_X10);
     checkSensorIdle("после записи настроек");
     runTo(20000);
     simSay("человек вошёл (ворота 3)");
@@ -254,41 +299,23 @@ static void scBootBright() {
 // после лампы шага 2.
 static void calibByButton(uint32_t silenceMs, uint32_t entryMs = 1000) {
     g_sensor.silenceMs = silenceMs;
-#ifdef NIGHT_LIGHT
-    g_world.lampLight = 2000;   // свет ночника на фоторезисторе: дежурка 5 % - +100
-#endif
     setup();
     runTo(5000);
     press(11000);   // 10 с - калибровка
     const uint32_t start = firstLed(Led::CalLeave, 0);
     CHECK(near(start, 5000 + CAL_PRESS_MS, 100), "калибровка началась через %d мс удержания", (int)(start - 5000));
-    // Человек входит, когда загорелась лампа шага 2 (сигнал «войти»; у ночника до неё - замер с дежуркой, слабее)
+    // Человек входит, когда загорелась лампа шага 2 (сигнал «войти»)
     runUntil([] { return lampAt(simNowMs()) >= LAMP_ON_PCT; }, 200000);
     const uint32_t lampOn = firstLampAtLeast(LAMP_ON_PCT, start);   // из журнала (runUntil видит на проход позже)
     runTo(lampOn + entryMs);
-    simSay("человек вошёл и ходит (ворота 1..4)%s", LAMP_ON_PCT == LAMP_FULL_PCT ? "" : ", включил свет в ванной");
+    simSay("человек вошёл и ходит (ворота 1..4)");
     g_sensor.personMoving = true;
-#ifdef NIGHT_LIGHT
-    g_world.ambient = 2300;
-#endif
     const uint32_t autoCmd = cmdTime(0x0009, start);
     CHECK(near(autoCmd, start + CAL_LEAVE_S * 1000, 300), "шаг 1 (0x0009) через %d мс после начала",
           (int)(autoCmd - start));
     const uint32_t step1End = autoCmd + (CAL_SCAN_S + CAL_SCAN_MARGIN_S) * 1000;
-#ifdef NIGHT_LIGHT
-    // Дежурка в шаге 1: в конце шага по CAL_STANDBY_WINDOW_MS каждый уровень, затем погашена до шага 2
-    const uint32_t sbOn = firstLamp(true, start);
-    CHECK(near(sbOn, step1End - STANDBY_LEVEL_COUNT * CAL_STANDBY_WINDOW_MS, 100), "шаг 1: дежурка за %.1f с до конца",
-          (step1End - sbOn) / 1e3);
-    for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
-        const uint32_t mid = sbOn + i * CAL_STANDBY_WINDOW_MS + CAL_STANDBY_WINDOW_MS / 2;   // середина окна уровня
-        CHECK(lampAt(mid) == STANDBY_LEVELS[i], "шаг 1: окно %u - дежурка %d %%", i, lampAt(mid));
-    }
-    CHECK(near(firstLamp(false, sbOn), step1End, 100) && lampAt(lampOn - 1) == 0, "дежурка погасла в конце шага 1");
-#else
     CHECK(lampAt(lampOn - 1) == 0 && firstLamp(true, start) == lampOn, "лампа не горела с начала калибровки до "
           "шага 2");
-#endif
     const uint32_t lastRead = cmdTime(0x0073, start, true);
     CHECK(lampOn >= step1End + CAL_READ_PAUSE_MS && lastRead < lampOn,
           "лампа шага 2 в %.1f с: после паузы %u с и чтения порогов (последнее 0x0073 в %.1f с)", lampOn / 1e3,
@@ -302,20 +329,16 @@ static void calibByButton(uint32_t silenceMs, uint32_t entryMs = 1000) {
     CHECK(firstLed(Led::Blue, lampOn) != NONE, "итог: красный / синий / зелёный");
     CHECK(g_flash.farGate == 6, "дальние ворота %u (человек на 1..4, соседние ворота 5 -> 6)", g_flash.farGate);
     CHECK(g_flash.ldrInputMode == LDR_DARK_LOW, "фоторезистор: прямая кривая (%u)", g_flash.ldrInputMode);
+#ifdef NIGHT_LIGHT
+    // Свет ночника калибровка датчика не трогает (калибровка фоторезистора отдельно) - по умолчанию
+    CHECK(g_flash.lightDarkLevel == 0 && g_flash.lightLitLevel == 0 && g_flash.lightThreshold == LIGHT_DEFAULT_THRESHOLD,
+          "свет не тронут: темно %u, светло %u, порог %u", g_flash.lightDarkLevel, g_flash.lightLitLevel,
+          g_flash.lightThreshold);
+    CHECK(lampAt(lampOn + CAL_PRESENCE_S * 1000 - 1000) == LAMP_ON_PCT, "ночник горит весь шаг 2");
+#else
     CHECK(near(g_flash.lightDarkLevel, 300, 5) && near(g_flash.lightLitLevel, 2300, 5) &&
           near(g_flash.lightThreshold, 1300, 5), "свет: темно %u, светло %u, порог %u", g_flash.lightDarkLevel,
           g_flash.lightLitLevel, g_flash.lightThreshold);
-#ifdef NIGHT_LIGHT
-    // Дежурка 1 / 3 / 5 % - свет +20 / +60 / +100: вкл темнее 300 + 25 % от 2000 = 800; погасить светлее 800 + свет +
-    // 10 % (200) = 1020 / 1060 / 1100; основной при ней - 1300 + свет = 1320 / 1360 / 1400
-    CHECK(near(g_flash.standbyOnThreshold, 800, 5), "дежурка: sbon %u", g_flash.standbyOnThreshold);
-    for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
-        const uint32_t add = 2000u * STANDBY_LEVELS[i] / 100;   // свет дежурки на фоторезисторе в модели
-        CHECK(near(g_flash.lightStandbyLevel[i], 300 + add, 5) && near(g_flash.standbyOffThreshold[i], 1000 + add, 5) &&
-              near(g_flash.lightThresholdStandby[i], 1300 + add, 5),
-              "дежурка %u %%: темно с ней %u, sboff %u, lightsb %u", STANDBY_LEVELS[i], g_flash.lightStandbyLevel[i],
-              g_flash.standbyOffThreshold[i], g_flash.lightThresholdStandby[i]);
-    }
 #endif
     CHECK(!memcmp(g_flash.trig, g_sensor.trig, sizeof(g_flash.trig)) &&
           !memcmp(g_flash.hold, g_sensor.hold, sizeof(g_flash.hold)), "во флеш - пороги из датчика (ворота 0: %u / %u)",
@@ -325,13 +348,6 @@ static void calibByButton(uint32_t silenceMs, uint32_t entryMs = 1000) {
     checkSensorIdle("после калибровки");
     // После калибровки - обычная работа
     const uint32_t t = simNowMs();
-#ifdef NIGHT_LIGHT
-    runTo(t + 5000);
-    simSay("свет в ванной выключили");
-    g_world.ambient = 300;
-    const uint32_t nightOn = runUntil([] { return lampAt(simNowMs()) > 0; }, LIGHT_RECHECK_MS + 1000);
-    CHECK(nightOn != NONE, "ночник: свет выключили - ночник вкл (%.1f с)", nightOn / 1e3);
-#endif
     runTo(t + 10000);
     simSay("человек вышел");
     g_sensor.personMoving = false;
@@ -576,9 +592,12 @@ static void scConsoleNight() {
     g_world.consoleInput = {{500, "on 5\r\n"},  {1000, "on 10 2000\r\n"}, {1500, "on 10 50\r\n"},
                             {2000, "pwm 50\r\n"}, {2500, "pwm 3000\r\n"},    {3000, "on 5\r\n"},
                             {3500, "pct 3 6 12 25 50\r\n"}, {4000, "pct 5 10\r\n"}, {4500, "pct 1 2 3 4 5 6\r\n"},
-                            {5000, "pct 0 10 20 35 60\r\n"}, {5500, "exit\r\n"}};
+                            {5000, "pct 0 10 20 35 60\r\n"}, {5200, "lightmax 2500\r\n"}, {5300, "lightmax 5000\r\n"},
+                            {5400, "show\r\n"}, {5500, "exit\r\n"}};
     setup();
     runTo(7000);
+    CHECK(g_flash.lightMaxThreshold == 2500 && countIn(g_consoleOut, "lightmax 2500, cob 0") == 1,
+          "lightmax 2500 сохранён и в show, 5000 - неверная (%u)", g_flash.lightMaxThreshold);
     const uint8_t pct[NIGHT_LEVEL_COUNT] = {3, 6, 12, 25, 50};   // ожидаемые уровни после pct
     CHECK(!memcmp(g_flash.nightPct, pct, sizeof(pct)), "pct сохранены: %u %u %u %u %u", g_flash.nightPct[0],
           g_flash.nightPct[1], g_flash.nightPct[2], g_flash.nightPct[3], g_flash.nightPct[4]);
@@ -586,7 +605,7 @@ static void scConsoleNight() {
     snprintf(expect, sizeof(expect), "ночник 5 %%, ШИМ %lu Гц", (unsigned long)NIGHT_PWM_HZ);
     CHECK(countIn(g_consoleOut, expect) == 1, "on 5: частота по умолчанию (%s)", expect);
     CHECK(countIn(g_consoleOut, "ночник 10 %, ШИМ 2000 Гц") == 1, "on 10 2000: заданная частота");
-    CHECK(countIn(g_consoleOut, "неверная команда") == 5, "on 10 50, pwm 50, три pct - неверные (%d)",
+    CHECK(countIn(g_consoleOut, "неверная команда") == 6, "on 10 50, pwm 50, три pct, lightmax 5000 - неверные (%d)",
           countIn(g_consoleOut, "неверная команда"));
     CHECK(countIn(g_consoleOut, "ночник 5 %, ШИМ 3000 Гц") == 1, "on 5 после pwm 3000 - частота из настройки");
     CHECK(g_flash.nightPwmHz == 3000, "pwm сохранена (%u)", g_flash.nightPwmHz);
@@ -632,16 +651,35 @@ static void scConsoleThresholds() {
           g_sensor.trig[3], g_sensor.hold[15]);
 }
 
-// Консоль: sens W V - параметр сразу в датчик (принят / отказ), датчик после - как в обычной работе.
+// Консоль: sens W V - параметр сразу в датчик (принят / отказ), не сохраняется: после выхода прошивка пишет в датчик
+// частоту из настроек; датчик после - как в обычной работе.
 static void scConsoleSens() {
     g_world.consoleJumper = true;
-    g_world.consoleInput = {{500, "sens 2 80\r\n"}, {1500, "sens 2 7\r\n"}, {2500, "exit\r\n"}};
+    g_world.consoleInput = {{500, "sens 2 60\r\n"}, {1500, "sens 2 7\r\n"}, {2500, "exit\r\n"}};
     setup();   // консоль выполняется целиком в setup - проверки по итогу
     runTo(5000);
-    CHECK(countIn(g_consoleOut, "слово 2 = 80 - принято") == 1, "ответ: принято");
+    CHECK(countIn(g_consoleOut, "слово 2 = 60 - принято") == 1, "ответ: принято");
     CHECK(countIn(g_consoleOut, "слово 2 = 7 - отказ") == 1, "sens 2 7 - отказ датчика");
-    CHECK(g_sensor.statusRateX10 == 80, "после отказа - прежнее %u", g_sensor.statusRateX10);
+    CHECK(g_sensor.statusRateX10 == SENSOR_STATUS_RATE_X10, "после выхода - частота из настроек %u (ждали %u)",
+          g_sensor.statusRateX10, SENSOR_STATUS_RATE_X10);
     checkSensorIdle("после sens");
+}
+
+// Консоль: rate S D - частоты отчётов датчика сохраняются и после выхода пишутся в датчик; неверные значения.
+static void scConsoleRate() {
+    g_world.consoleJumper = true;
+    g_world.consoleInput = {{500, "rate 40 20\r\n"}, {1000, "rate 7 20\r\n"}, {1500, "rate 85 20\r\n"},
+                            {2000, "rate 40\r\n"},    {2500, "show\r\n"},      {3000, "exit\r\n"}};
+    setup();   // консоль выполняется целиком в setup - проверки по итогу
+    runTo(6000);
+    CHECK(g_flash.sensorStatusRateX10 == 40 && g_flash.sensorDistanceRateX10 == 20, "сохранено: rate %u %u",
+          g_flash.sensorStatusRateX10, g_flash.sensorDistanceRateX10);
+    CHECK(countIn(g_consoleOut, "неверная команда") == 3, "не шаг 5, больше 80, одно число - неверные (%d)",
+          countIn(g_consoleOut, "неверная команда"));
+    CHECK(countIn(g_consoleOut, "rate 40 20 (Гц x10)") == 1, "show: rate 40 20");
+    CHECK(g_sensor.statusRateX10 == 40 && g_sensor.distanceRateX10 == 20, "в датчике: %u / %u", g_sensor.statusRateX10,
+          g_sensor.distanceRateX10);
+    checkSensorIdle("после rate");
 }
 
 // Консоль: монитор с энергиями ворот (банка на воротах 2). eol - конец строки терминала.
@@ -848,6 +886,97 @@ static void scStandbyPresence() {
     runTo(left + (OFF_DELAY_S + MIN_ON_DEFAULT_S) * 1000 + 2000);
     CHECK(lampAt(simNowMs()) == STANDBY_LEVELS[2], "основной погас - снова дежурка %d %%", lampAt(simNowMs()));
 }
+
+// Калибровка фоторезистора: в шаге 0 отпустить и нажать BOOT; свет в ванной горит - выключают за шаг 1, в шаге 3
+// включают на максимум (3000). Модель: свет ночника +2000 при 100 % (верхний уровень 60 % - +1200, выбранный 20 % -
+// +400, дежурка +20 / +60 / +100). Ждём: темно 300, на максимуме без ночника 3400 - 400 = 3000, размах 2700, light 1650,
+// lightmax 3000 - 10 % (270) = 2730, cob 2000; дежурка: sbon 300 + 25 % = 975, sboff 975 + свет + 270, lightsb 1650 +
+// свет.
+static void scLdrCalib() {
+    presetCalib();
+    g_world.lampLight = 2000;
+    g_world.ambient = 2300;
+    setup();
+    runTo(5000);
+    press(11000);
+    runTo(simNowMs() + 1000);
+    press(300);
+    const uint32_t start = firstLed(Led::LdrDarkWait, 0);
+    CHECK(near(start, simNowMs() - 300 + LDR_CAL_PRESS_MS, 50), "калибровка фоторезистора: синие вспышки через %d мс "
+          "нажатия", (int)(start - (simNowMs() - 300)));
+    runTo(start + 5000);
+    simSay("свет в ванной выключили");
+    g_world.ambient = 300;
+    const uint32_t cobAt = start + LDR_DARK_WAIT_MS + CAL_LIGHT_WINDOW_MS;   // начало шага 2
+    runTo(cobAt + CAL_STANDBY_WINDOW_MS / 2);
+    CHECK(lampAt(simNowMs()) == NIGHT_LEVELS[NIGHT_LEVEL_COUNT - 1], "шаг 2: ночник %d %% (верхний уровень)",
+          lampAt(simNowMs()));
+    for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
+        const uint32_t mid = cobAt + (i + 1) * CAL_STANDBY_WINDOW_MS + CAL_STANDBY_WINDOW_MS / 2;
+        runTo(mid);
+        CHECK(lampAt(mid) == STANDBY_LEVELS[i], "шаг 2: дежурка %d %%", lampAt(mid));
+    }
+    const uint32_t maxAt = cobAt + (1 + STANDBY_LEVEL_COUNT) * CAL_STANDBY_WINDOW_MS;   // начало шага 3
+    runTo(maxAt + 5000);
+    CHECK(ledAt(simNowMs()) == (int)Led::LdrMaxWait && lampAt(simNowMs()) == LAMP_ON_PCT,
+          "шаг 3: белые вспышки (%s), ночник %d %%", ledName(ledAt(simNowMs())), lampAt(simNowMs()));
+    simSay("свет в ванной на максимум");
+    g_world.ambient = 3000;
+    runTo(maxAt + LDR_MAX_WAIT_MS + CAL_LIGHT_WINDOW_MS + 3000);
+    CHECK(g_saves == 1, "сохранено (записей %d)", g_saves);
+    CHECK(firstLed(Led::Blue, maxAt) != NONE, "итог: красный / синий / зелёный");
+    CHECK(cmdTime(0x0009, 0) == NONE && g_sensor.trig[0] == 35 && g_sensor.farGate == 6,
+          "датчик не калибровался (пороги %u, дальние ворота %u)", g_sensor.trig[0], g_sensor.farGate);
+    CHECK(g_flash.ldrInputMode == LDR_DARK_LOW && near(g_flash.lightDarkLevel, 300, 5) &&
+          near(g_flash.lightLitLevel, 3000, 8) && near(g_flash.lightThreshold, 1650, 8),
+          "свет: темно %u, на максимуме без ночника %u, light %u", g_flash.lightDarkLevel, g_flash.lightLitLevel,
+          g_flash.lightThreshold);
+    CHECK(near(g_flash.lightMaxThreshold, 2730, 10) && near(g_flash.lightCobFullLevel, 2000, 10),
+          "lightmax %u, cob %u", g_flash.lightMaxThreshold, g_flash.lightCobFullLevel);
+    CHECK(near(g_flash.standbyOnThreshold, 975, 8), "дежурка: sbon %u", g_flash.standbyOnThreshold);
+    for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
+        const uint32_t add = 2000u * STANDBY_LEVELS[i] / 100;   // свет дежурки на фоторезисторе в модели
+        CHECK(near(g_flash.standbyOffThreshold[i], 1245 + add, 10) && near(g_flash.lightThresholdStandby[i], 1650 + add, 10),
+              "дежурка %u %%: sboff %u, lightsb %u", STANDBY_LEVELS[i], g_flash.standbyOffThreshold[i],
+              g_flash.lightThresholdStandby[i]);
+    }
+    CHECK(lampAt(simNowMs()) == 0 && ledAt(simNowMs()) == (int)Led::Off, "после калибровки ночник и индикатор погашены");
+    checkSensorIdle("после калибровки фоторезистора");
+}
+
+// Свет на максимуме: ночник горит (темно), свет в ванной обычный - горит; на максимуме - гаснет, несмотря на
+// присутствие; темно - снова горит. Порог - со светом ночника своей яркости: на 35 % при 2700 горит (на 20 % погас бы).
+static void scNightMaxLight() {
+    presetCalib();
+    g_flash.lightMaxThreshold = 2730;
+    g_flash.lightCobFullLevel = 2000;
+    g_world.lampLight = 2000;
+    g_sensor.personGate = 2;
+    setup();
+    runTo(10000);
+    CHECK(lampAt(simNowMs()) == LAMP_ON_PCT, "темно, человек - ночник %d %%", lampAt(simNowMs()));
+    simSay("свет в ванной обычный: 2000 (+400 ночник < 2730 + 400)");
+    g_world.ambient = 2000;
+    runTo(simNowMs() + 3000);
+    CHECK(lampAt(simNowMs()) == LAMP_ON_PCT, "обычный свет - ночник горит");
+    press(300);
+    simSay("свет 2700: с ночником 35 %% - 3400, порог 2730 + 700 = 3430");
+    g_world.ambient = 2700;
+    runTo(simNowMs() + 3000);
+    CHECK(lampAt(simNowMs()) == NIGHT_LEVELS[NIGHT_DEFAULT_LEVEL + 1], "35 %%: горит (%d %%)", lampAt(simNowMs()));
+    simSay("свет на максимуме: 3000");
+    g_world.ambient = 3000;
+    const uint32_t t = simNowMs();
+    const uint32_t off = runUntil([] { return lampAt(simNowMs()) == 0; }, LIGHT_MAX_CHECK_MS + 500);
+    CHECK(off != NONE && off - t <= LIGHT_MAX_CHECK_MS + 100, "погас за %.1f с", (off - t) / 1e3);
+    runTo(simNowMs() + 15000);
+    CHECK(firstLamp(true, t) == NONE && g_sensor.ot2, "человек есть, свет на максимуме - не загорался");
+    simSay("свет выключили");
+    g_world.ambient = 300;
+    const uint32_t dark = simNowMs();
+    const uint32_t on = runUntil([] { return lampAt(simNowMs()) > 0; }, LIGHT_RECHECK_MS + 1000);
+    CHECK(on != NONE, "темно - снова горит через %.1f с", (on - dark) / 1e3);
+}
 #endif
 
 struct Scenario {
@@ -860,6 +989,8 @@ static const Scenario SCENARIOS[] = {
     {"calib_from_v6", scCalibFromV6},
     {"calib_from_v7", scCalibFromV7},
     {"calib_from_v8", scCalibFromV8},
+    {"calib_from_v9", scCalibFromV9},
+    {"calib_from_v10", scCalibFromV10},
     {"calib_ok", scCalibOk},
     {"calib_late_entry", scCalibLateEntry},
     {"calib_slow_sensor", scCalibSlowSensor},
@@ -872,6 +1003,7 @@ static const Scenario SCENARIOS[] = {
     {"console_settings", scConsoleSettings},
     {"console_thresholds", scConsoleThresholds},
     {"console_sens", scConsoleSens},
+    {"console_rate", scConsoleRate},
     {"console_mon", scConsoleMon},
     {"console_mon_crlf", scConsoleMonCrLf},
     {"console_sensor", scConsoleSensor},
@@ -882,6 +1014,8 @@ static const Scenario SCENARIOS[] = {
     {"standby_button", scStandbyButton},
     {"standby_light", scStandbyLight},
     {"standby_presence", scStandbyPresence},
+    {"ldr_calib", scLdrCalib},
+    {"night_max_light", scNightMaxLight},
 #endif
 #ifndef NIGHT_LIGHT
     {"supply_fault", scSupplyFault},

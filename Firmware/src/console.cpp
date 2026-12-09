@@ -33,10 +33,12 @@ static void help(Stream& s) {
              "  ldr 0|1|2   - фоторезистор: 0 - нет (свет не проверяется, всегда «темно»); 1 - больше света -\n"
              "                больший отсчёт АЦП (темно - малый); 2 - больше света - меньший отсчёт (темно - большой)\n"
              "  far N       - дальние ворота 1..%u (дальность, ворота около 0,7 м); 0 - не писать в датчик\n"
+             "  rate S D    - частоты отчётов датчика, Гц x10: состояния S, расстояния D (человек есть); %u..%u,\n"
+             "                шаг %u; меньше - датчик экономичнее, но, вероятно, медленнее замечает\n"
              "  0: 53 / 47  - пороги ворот 0..%u: срабатывания / удержания, как в show; в строке - одни ворота или\n"
              "                несколько подряд: 0: 53 / 47 1: 52 / 46 ...; вставить все строки из show или sensor\n",
              OFF_DELAY_MIN_S, OFF_DELAY_MAX_S, OFF_DELAY_STEP_S, STUCK_DELTA_DB_MAX, (unsigned long)ADC_FULL,
-             SENSOR_FAR_MAX, SENSOR_GATES - 1);
+             SENSOR_FAR_MAX, SENSOR_RATE_X10_MIN, SENSOR_RATE_X10_MAX, SENSOR_RATE_X10_STEP, SENSOR_GATES - 1);
 #ifdef NIGHT_LIGHT
     s.printf("  level N     - выбранный уровень яркости ночника 0..%u\n"
              "  pct P0 P1.. - яркость всех уровней через пробел, %%: 1..%lu (уровень 0 - минимум при перегреве)\n"
@@ -47,6 +49,8 @@ static void help(Stream& s) {
              "  sbon N      - дежурка вкл, если свет темнее N (отсчёт АЦП, как «свет сейчас»)\n"
              "  sboff N1 .. - по уровням дежурки: горящая гаснет, если светлее (её свет тоже на фоторезисторе)\n"
              "  lightsb N1 .. - по уровням дежурки: порог основного света, пока она горит (вместо light)\n"
+             "  lightmax N  - ночник горит и светлее N + его собственный свет (cob в show x яркость / 100) - свет в\n"
+             "                ванной на максимуме, погасить несмотря на присутствие; 0 - не проверять\n"
              "  on P [F]    - включить ночник с яркостью P, %%: 0..%lu (0 - выкл), частота ШИМ F, Гц (без F - pwm);\n"
              "                проверка, не сохраняется\n",
              NIGHT_LEVEL_COUNT - 1, (unsigned long)NIGHT_PWM_RANGE, NIGHT_TMAX_MIN_C, NIGHT_TMAX_MAX_C,
@@ -57,7 +61,7 @@ static void help(Stream& s) {
     s.printf("  sensor      - диагностика датчика: отчёты по UART, ответ на команды, пороги в датчике\n"
              "  sens W V    - опыт: параметр датчика W = V сразу в датчик, не сохраняется (табл. 2-2, W десятичное):\n"
              "                2 - отчёт состояния, Гц x10 (5..80); 12 - отчёт расстояния, Гц x10; 11 - отклик 5 / 10;\n"
-             "                10 - ближние ворота; 5, 6, 11 прошивка перезаписывает при каждом включении\n"
+             "                10 - ближние ворота; 5, 6, 11, 2, 12 прошивка перезаписывает при каждом включении\n"
              "  mon         - монитор: OT2, отчёт датчика, свет, кнопка BOOT; выход - любая клавиша\n"
              "  calib       - выйти и запустить калибровку (как удержание BOOT %lu с)\n"
              "  reset       - настройки по умолчанию (калибровка стирается)\n"
@@ -78,7 +82,8 @@ static void printValues(Stream& s, const T* v, uint8_t count) {
 static void show(Stream& s, const Calib& c) {
     s.printf("Версия %s, калибровка датчика: %s\n", FW_VERSION,
              sensorCalibrated(c) ? "есть" : "нет (заводские пороги)");
-    s.printf("delay %u с, minon %u с, far %u", c.offDelay, c.minOnS, c.farGate);
+    s.printf("delay %u с, minon %u с, far %u, rate %u %u (Гц x10)", c.offDelay, c.minOnS, c.farGate,
+             c.sensorStatusRateX10, c.sensorDistanceRateX10);
 #ifdef NIGHT_LIGHT
     s.printf(", level %u, pct", c.nightLevel);
     for (uint8_t l = 0; l < NIGHT_LEVEL_COUNT; l++) {
@@ -94,6 +99,8 @@ static void show(Stream& s, const Calib& c) {
     printValues(s, c.lightThresholdStandby, STANDBY_LEVEL_COUNT);
     s.printf("; калибровка: темно с дежуркой");
     printValues(s, c.lightStandbyLevel, STANDBY_LEVEL_COUNT);
+    s.printf("\nсвет на максимуме: lightmax %u%s, cob %u (свет ночника на фоторезисторе при 100 %%)",
+             c.lightMaxThreshold, c.lightMaxThreshold ? "" : " - не проверяется", c.lightCobFullLevel);
 #endif
     if (c.ldrInputMode == LDR_NONE) {
         s.printf("\nldr 0: фоторезистора нет, свет не проверяется\n");
@@ -107,6 +114,11 @@ static void show(Stream& s, const Calib& c) {
     for (uint8_t g = 0; g < SENSOR_GATES; g++) {
         s.printf("%2u: %lu / %lu\n", g, (unsigned long)c.trig[g], (unsigned long)c.hold[g]);
     }
+}
+
+// Частота отчёта датчика, Гц x 10, допустима (табл. 2-2).
+static bool sensorRateOk(unsigned long v) {
+    return v >= SENSOR_RATE_X10_MIN && v <= SENSOR_RATE_X10_MAX && v % SENSOR_RATE_X10_STEP == 0;
 }
 
 // sens W V: общий параметр датчика W (табл. 2-2) = V - сразу в датчик, для опытов; в настройки прибора не сохраняется.
@@ -420,6 +432,10 @@ static bool execute(Stream& s, Calib& c, const char* line, bool& calib) {
     } else if (n == 2 && !strcmp(cmd, "far") && a <= SENSOR_FAR_MAX) {
         c.farGate = (uint8_t)a;
         ok = true;
+    } else if (n == 3 && !strcmp(cmd, "rate") && sensorRateOk(a) && sensorRateOk(b)) {
+        c.sensorStatusRateX10 = (uint8_t)a;
+        c.sensorDistanceRateX10 = (uint8_t)b;
+        ok = true;
     } else if (const uint8_t gates = parseThresholds(line, c)) {
         s.printf("пороги ворот: %u\n", gates);
         ok = true;
@@ -444,6 +460,9 @@ static bool execute(Stream& s, Calib& c, const char* line, bool& calib) {
         ok = true;
     } else if (!strcmp(cmd, "lightsb") && parseValues(line, list, STANDBY_LEVEL_COUNT, 0, ADC_FULL)) {
         copyValues(c.lightThresholdStandby, list, STANDBY_LEVEL_COUNT);
+        ok = true;
+    } else if (n == 2 && !strcmp(cmd, "lightmax") && a <= ADC_FULL) {
+        c.lightMaxThreshold = (uint16_t)a;
         ok = true;
     } else if (n == 2 && !strcmp(cmd, "tmax") && a >= NIGHT_TMAX_MIN_C && a <= NIGHT_TMAX_MAX_C) {
         c.tempMax = (int8_t)a;

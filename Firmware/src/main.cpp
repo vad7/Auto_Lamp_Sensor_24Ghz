@@ -4,13 +4,18 @@
 // задержка в десятках секунд, короткое нажатие +10 с, длинное -10 с, DELAY_EXIT_MS без нажатий - сохранить.
 // Калибровка (Readme.md, «Калибровка»): удержание BOOT CAL_PRESS_MS. Без неё (первое включение) - датчик с заводскими
 // порогами, порог света LIGHT_DEFAULT_THRESHOLD.
-//  0. Индикатор красный / зелёный по очереди, лампа выкл: CAL_LEAVE_S на выход из комнаты.
-//  1. Индикатор красный, дверь закрыта, снаружи ходят 1 мин - автокалибровка порогов датчика по фону
-//     (команда 0x0009), замер «темно» - в последние CAL_LIGHT_WINDOW_MS шага индикатор погашен (не засвечивает фоторезистор).
-//  2. Индикатор зелёный, лампа вкл, внутри стоят и ходят 1 мин - проверка, что датчик видит человека, граница
-//     комнаты (дальние ворота), замер «лампа горит» - так же при погашенном индикаторе. Ночник на шаге 2 не горит: свет
-//     в ванной включает человек.
+//  0. Индикатор красный / зелёный по очереди, лампа выкл: CAL_LEAVE_S на выход из комнаты. Ночник: отпустить и снова
+//     нажать BOOT дольше LDR_CAL_PRESS_MS - вместо датчика калибровка фоторезистора (ниже).
+//  1. Индикатор красный, дверь закрыта, снаружи ходят 2 мин - автокалибровка порогов датчика по фону
+//     (команда 0x0009); лампа 230 В: замер «темно» - в последние CAL_LIGHT_WINDOW_MS шага индикатор погашен (не
+//     засвечивает фоторезистор).
+//  2. Индикатор зелёный, лампа вкл, внутри стоят и ходят 30 с - проверка, что датчик видит человека, граница
+//     комнаты (дальние ворота); лампа 230 В: замер «лампа горит» - так же при погашенном индикаторе.
 //  3. Индикатор не горит - калибровка сохранена. Ошибка - индикатор мигает красным.
+// Калибровка фоторезистора ночника (свет калибровка датчика у ночника не трогает): 1 - синие вспышки, выключить свет,
+// замер «темно»; 2 - замер света ночника на верхнем уровне и дежурки на каждом уровне; 3 - белые вспышки, ночник горит
+// на выбранном уровне, включить свет в ванной на максимум - замер. Ночник горит, а свет в ванной на максимуме - гаснет,
+// несмотря на присутствие.
 // Нет связи с датчиком: не принял настройки за SENSOR_ATTEMPTS попыток - индикатор мигает красным постоянно.
 // Обрыв основного стабилитрона D1 (напряжение блока выше SUPPLY_FAULT_MV) - индикатор постоянно часто мигает
 // красным, лампа работает как обычно.
@@ -33,8 +38,22 @@ enum class Mode : uint8_t {
     Normal, SetDelay, CalLeave, CalAbsence, CalPresence, Result, Stuck,
 #ifdef NIGHT_LIGHT
     SetPwm,   // настройка частоты ШИМ кнопкой
+    CalLdr,   // калибровка фоторезистора
 #endif
 };
+
+#ifdef NIGHT_LIGHT
+// Отрезки калибровки фоторезистора ночника по порядку.
+enum LdrSlot : uint8_t {
+    LDR_SLOT_DARK_WAIT,   // шаг 1: синие вспышки - выключить свет
+    LDR_SLOT_DARK,        // шаг 1: замер «темно»
+    LDR_SLOT_COB,         // шаг 2: ночник на верхнем уровне
+    LDR_SLOT_STANDBY,     // шаг 2: дежурка на уровнях 1..STANDBY_LEVEL_COUNT (отрезок на уровень)
+    LDR_SLOT_MAX_WAIT = LDR_SLOT_STANDBY + STANDBY_LEVEL_COUNT,   // шаг 3: белые вспышки, ночник горит - свет на максимум
+    LDR_SLOT_MAX,         // шаг 3: замер «свет на максимуме»
+    LDR_SLOT_COUNT,       // число отрезков
+};
+#endif
 
 static Calib    s_cal;                        // действующая калибровка
 static Mode     s_mode = Mode::Normal;        // режим работы
@@ -52,7 +71,9 @@ static uint32_t s_lightStepMs = 0;            // последний замер �
 static uint32_t s_lightSum = 0;               // сумма замеров света на шаге калибровки, отсчёты АЦП
 static uint16_t s_lightCount = 0;             // число замеров света на шаге калибровки
 static bool     s_lightWindow = false;        // конец шага калибровки: индикатор погашен, идут замеры света
+#ifndef NIGHT_LIGHT   // у ночника свет мерит калибровка фоторезистора
 static uint16_t s_darkLevel = 0;              // свет на шаге 1 (лампа выкл), отсчёты АЦП
+#endif
 static uint32_t s_trig[SENSOR_GATES];         // пороги срабатывания после автокалибровки шага 1
 static uint32_t s_energyMax[SENSOR_GATES];    // шаг 2: максимум энергии по воротам (для журнала)
 static uint16_t s_gateHits[SENSOR_GATES];     // шаг 2: кадров с человеком, где энергия ворот >= порога
@@ -88,12 +109,10 @@ static uint32_t s_standbyQuietMs = 0;         // основной свет ил�
                                               // STANDBY_SETTLE_MS
 static bool     s_preview = false;            // светло: новый уровень дежурки показывается NIGHT_PREVIEW_MS
 static uint32_t s_previewMs = 0;              // начало показа уровня дежурки (millis)
-static int8_t   s_standbyPhase = -1;          // калибровка, шаг 1: уровень дежурки, с которым идёт замер (индекс);
-                                              // -1 - замер «темно» или замеров нет
-static uint32_t s_standbySum[STANDBY_LEVEL_COUNT];     // суммы замеров света с дежуркой на уровне, отсчёты АЦП
-static uint16_t s_standbyCount[STANDBY_LEVEL_COUNT];   // число замеров света с дежуркой на уровне
-static uint16_t s_standbyDarkLevel[STANDBY_LEVEL_COUNT];   // свет на шаге 1 с дежуркой на уровне, отсчёты АЦП;
-                                                           // 0 - не мерили
+static uint8_t  s_ldrSlot = LDR_SLOT_COUNT;   // калибровка фоторезистора: отрезок, выставленный на индикатор и ночник
+static uint32_t s_ldrSum[LDR_SLOT_COUNT];     // калибровка фоторезистора: суммы замеров света по отрезкам, отсчёты АЦП
+static uint16_t s_ldrCount[LDR_SLOT_COUNT];   // калибровка фоторезистора: число замеров по отрезкам
+static uint32_t s_maxLightCheckMs = 0;        // ночник горит: последний замер света для порога максимума (millis)
 #endif
 
 // Индикатор вне калибровки: погашен или мигает - нет связи с датчиком, обрыв D1.
@@ -196,6 +215,12 @@ static void standbyDefaults(Calib& c) {
     standbyFromLight(c);
 }
 
+// Частоты отчётов датчика по умолчанию.
+static void sensorRateDefaults(Calib& c) {
+    c.sensorStatusRateX10 = SENSOR_STATUS_RATE_X10;
+    c.sensorDistanceRateX10 = SENSOR_DISTANCE_RATE_X10;
+}
+
 void calibDefaults(Calib& c) {
     memset(&c, 0, sizeof(c));
     c.magic = CALIB_MAGIC;
@@ -212,6 +237,7 @@ void calibDefaults(Calib& c) {
     c.stuckDeltaDb = STUCK_DELTA_DB_DEFAULT;
     c.nightPwmHz = NIGHT_PWM_HZ;
     standbyDefaults(c);
+    sensorRateDefaults(c);
 }
 
 // Записывает в датчик сохранённую калибровку (пороги, дальние ворота, задержку) и минимальный отчёт.
@@ -221,7 +247,8 @@ static bool applyCalib() {
     const bool ok = ldEnableConfig() &&
                     (!sensorCalibrated(s_cal) || (ldWriteThresholds(LD_CMD_WRITE_TRIG, s_cal.trig) &&
                                              ldWriteThresholds(LD_CMD_WRITE_HOLD, s_cal.hold))) &&
-                    ldWriteParams(s_cal.farGate, s_cal.offDelay) && ldSetStandardMode(false);
+                    ldWriteParams(s_cal.farGate, s_cal.offDelay, s_cal.sensorStatusRateX10,
+                                  s_cal.sensorDistanceRateX10) && ldSetStandardMode(false);
     ldEndConfig();
     boardSensorEnd();
     LOG("Калибровка записана в датчик: %s\n", ok ? "да" : "ОШИБКА");
@@ -314,96 +341,71 @@ static void resetLight(uint32_t now) {
     s_lightCount = 0;
     s_lightWindow = false;
     s_lightStepMs = now - CAL_LIGHT_STEP_MS;   // первый замер - сразу, как начнутся замеры
-#ifdef NIGHT_LIGHT
-    s_standbyPhase = -1;
-    memset(s_standbySum, 0, sizeof(s_standbySum));
-    memset(s_standbyCount, 0, sizeof(s_standbyCount));
-#endif
 }
 
+#ifndef NIGHT_LIGHT   // у ночника свет мерит отдельная калибровка фоторезистора
 // Замеры света - только в конце шага длительностью stepMs: индикатор гаснет, чтобы не засвечивать фоторезистор.
-// Ночник, шаг 1: после «темно» - по CAL_STANDBY_WINDOW_MS с дежуркой на каждом уровне (её свет на фоторезисторе).
 static void sampleLight(uint32_t now, uint32_t stepMs) {
-    uint32_t window = CAL_LIGHT_WINDOW_MS;   // длина окна замеров в конце шага, мс
-#ifdef NIGHT_LIGHT
-    const bool standbyWindow = s_mode == Mode::CalAbsence && s_cal.ldrInputMode != LDR_NONE;   // шаг 1 - и дежурка
-    if (standbyWindow) {
-        window += STANDBY_LEVEL_COUNT * CAL_STANDBY_WINDOW_MS;
-    }
-#endif
-    const uint32_t end = now - s_phaseMs + window;   // > stepMs - идёт окно замеров
+    const uint32_t end = now - s_phaseMs + CAL_LIGHT_WINDOW_MS;   // > stepMs - идёт окно замеров
     if (end < stepMs) {
         return;
     }
-    uint32_t settled = end - stepMs;   // мс от начала окна (части окна с дежуркой на уровне)
     if (!s_lightWindow) {
         s_lightWindow = true;
         boardLed(Led::Off);
-#ifdef NIGHT_LIGHT
-        if (s_mode == Mode::CalPresence && s_cal.ldrInputMode != LDR_NONE) {
-            setLamp(false);   // замер «светло» - свет ванной, без свечения самого ночника
-        }
-#endif
     }
-#ifdef NIGHT_LIGHT
-    if (standbyWindow && settled >= CAL_LIGHT_WINDOW_MS) {
-        uint32_t index = (settled - CAL_LIGHT_WINDOW_MS) / CAL_STANDBY_WINDOW_MS;   // уровень дежурки
-        index = index < STANDBY_LEVEL_COUNT ? index : STANDBY_LEVEL_COUNT - 1;
-        if (s_standbyPhase != (int8_t)index) {
-            s_standbyPhase = (int8_t)index;
-            boardLamp(s_cal.standbyPct[index]);
-        }
-        settled = settled - CAL_LIGHT_WINDOW_MS - index * CAL_STANDBY_WINDOW_MS;
-    }
-#endif
-    if (settled >= CAL_LIGHT_SETTLE_MS && now - s_lightStepMs >= CAL_LIGHT_STEP_MS) {
+    if (end - stepMs >= CAL_LIGHT_SETTLE_MS && now - s_lightStepMs >= CAL_LIGHT_STEP_MS) {
         s_lightStepMs = now;
-        const uint16_t level = boardLight();   // отсчёт фоторезистора
-#ifdef NIGHT_LIGHT
-        if (s_standbyPhase >= 0) {
-            s_standbySum[s_standbyPhase] += level;
-            s_standbyCount[s_standbyPhase]++;
-            return;
-        }
-#endif
-        s_lightSum += level;
+        s_lightSum += boardLight();
         s_lightCount++;
     }
 }
+#else
+// Калибровка фоторезистора: длительность отрезка, мс.
+static uint32_t ldrSlotMs(uint8_t slot) {
+    return slot == LDR_SLOT_DARK_WAIT                    ? LDR_DARK_WAIT_MS
+           : slot == LDR_SLOT_MAX_WAIT                   ? LDR_MAX_WAIT_MS
+           : slot == LDR_SLOT_DARK || slot == LDR_SLOT_MAX ? CAL_LIGHT_WINDOW_MS
+                                                           : CAL_STANDBY_WINDOW_MS;
+}
+#endif
 
 // Описание стадий калибровки (консоль calib - перед запуском; кнопка - в монитор порта, если открыт).
 void calibPlan(Stream& s) {
+#ifndef NIGHT_LIGHT
     const bool ldr = s_cal.ldrInputMode != LDR_NONE;   // замеры света идут (фоторезистор есть)
     const unsigned long win = CAL_LIGHT_WINDOW_MS / 1000;   // окно замера света в конце шага, с
+#endif
     s.printf("Калибровка, стадии (всего около %lu с):\n",
              (unsigned long)(CAL_LEAVE_S + CAL_SCAN_S + CAL_SCAN_MARGIN_S + CAL_READ_PAUSE_MS / 1000 + CAL_PRESENCE_S));
     s.printf("  1. ожидание %lu с - выйти из комнаты; LED красный / зелёный\n", (unsigned long)CAL_LEAVE_S);
+#ifdef NIGHT_LIGHT
+    uint32_t ldrMs = 0;   // длительность калибровки фоторезистора, мс
+    for (uint8_t slot = 0; slot < LDR_SLOT_COUNT; slot++) {
+        ldrMs += ldrSlotMs(slot);
+    }
+    s.printf("     отпустить и снова нажать BOOT - вместо датчика калибровка фоторезистора, %lu с: %lu с выключить "
+             "свет (LED мигает синим), замер «темно», ночник светит верхним уровнем и уровнями дежурки, %lu с "
+             "включить свет в ванной на максимум (LED мигает белым, ночник горит), замер\n",
+             (unsigned long)(ldrMs / 1000), (unsigned long)(LDR_DARK_WAIT_MS / 1000),
+             (unsigned long)(LDR_MAX_WAIT_MS / 1000));
+#endif
     s.printf("  2. %lu с снаружи, двери закрыты, в зоне датчика никого - автокалибровка датчика по фону; "
              "LED красный\n", (unsigned long)(CAL_SCAN_S + CAL_SCAN_MARGIN_S));
+#ifndef NIGHT_LIGHT
     if (ldr) {
-#ifdef NIGHT_LIGHT
-        s.printf("     последние %lu с LED не горит: %lu с замер «темно», затем по %lu с ночник светит уровнями "
-                 "дежурной подсветки", win + STANDBY_LEVEL_COUNT * CAL_STANDBY_WINDOW_MS / 1000, win,
-                 (unsigned long)(CAL_STANDBY_WINDOW_MS / 1000));
-        for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
-            s.printf(" %u", s_cal.standbyPct[i]);
-        }
-        s.printf(" %% - замер её света\n");
-#else
         s.printf("     последние %lu с LED не горит - замер «темно»\n", win);
-#endif
     }
+#endif
     s.printf("     затем пауза %lu с и чтение порогов из датчика (до %u попыток раз в %lu с) - оставаться снаружи; "
              "LED красный\n", (unsigned long)(CAL_READ_PAUSE_MS / 1000), CAL_READ_TRIES,
              (unsigned long)(CAL_READ_RETRY_MS / 1000));
     s.printf("  3. %lu с войти и ходить внутри - свет загорается; LED зелёный\n", (unsigned long)CAL_PRESENCE_S);
+#ifndef NIGHT_LIGHT
     if (ldr) {
-#ifdef NIGHT_LIGHT
-        s.printf("     включить свет в ванной; последние %lu с LED и ночник не горят - замер «светло»\n", win);
-#else
         s.printf("     последние %lu с LED не горит - замер «лампа горит»\n", win);
-#endif
     }
+#endif
     s.printf("  4. итог: успех - LED красный / синий / зелёный, ошибка - %u вспышек красным (причина - в мониторе)\n",
              CAL_FAIL_FLASHES);
 }
@@ -443,12 +445,12 @@ static void startAbsence(uint32_t now) {
     const bool ok = ldEnableConfig() && ldStartAutoThreshold(AUTO_TRIG_FACTOR, AUTO_HOLD_FACTOR, CAL_SCAN_S);
     ldEndConfig();
     LOG("Автокалибровка датчика запущена: %s\n", ok ? "да" : "нет ответа");   // ACK 0x0009 в протоколе неясен
+#ifdef NIGHT_LIGHT
+    calMsg("2. снаружи, двери закрыты, %lu с (автокалибровка датчика по фону: %s); LED красный",
+           (unsigned long)(CAL_SCAN_S + CAL_SCAN_MARGIN_S), ok ? "запущена" : "нет ответа");
+#else
     calMsg("2. снаружи, двери закрыты, %lu с (автокалибровка датчика по фону: %s); LED красный, последние %lu с "
            "не горит", (unsigned long)(CAL_SCAN_S + CAL_SCAN_MARGIN_S), ok ? "запущена" : "нет ответа",
-#ifdef NIGHT_LIGHT
-           (unsigned long)((CAL_LIGHT_WINDOW_MS +
-                            (s_cal.ldrInputMode != LDR_NONE ? STANDBY_LEVEL_COUNT * CAL_STANDBY_WINDOW_MS : 0)) / 1000));
-#else
            (unsigned long)(CAL_LIGHT_WINDOW_MS / 1000));
 #endif
     (void)ok;
@@ -464,20 +466,12 @@ static void startAbsence(uint32_t now) {
 // не отвечает и сбивается (work/ld2410s_sniff_notes.md). Лампа выкл, индикатор красный - снаружи.
 static void startPresence(uint32_t now) {
     calMsg("за шаг отчётов датчика %u, последний ход автокалибровки %u %%", s_scanReports, s_scanProgress);
+#ifndef NIGHT_LIGHT
     if (s_lightCount == 0) {
         fail("нет замеров света");
         return;
     }
     s_darkLevel = (uint16_t)(s_lightSum / s_lightCount);
-#ifdef NIGHT_LIGHT
-    setLamp(false);   // конец замера с дежуркой
-    for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
-        s_standbyDarkLevel[i] = s_standbyCount[i] ? (uint16_t)(s_standbySum[i] / s_standbyCount[i]) : 0;
-        if (s_standbyCount[i]) {
-            calMsg("свет: темно %u, с дежурной подсветкой %u %% - %u", s_darkLevel, s_cal.standbyPct[i],
-                   s_standbyDarkLevel[i]);
-        }
-    }
 #endif
     calMsg("пауза %lu с, затем чтение порогов из датчика (до %u попыток раз в %lu с); LED красный - оставаться снаружи",
            (unsigned long)(CAL_READ_PAUSE_MS / 1000), CAL_READ_TRIES, (unsigned long)(CAL_READ_RETRY_MS / 1000));
@@ -507,15 +501,18 @@ static void readScanThresholds(uint32_t now) {
         return;
     }
     s_sensorReady = true;
-    LOG("Калибровка, шаг 2: присутствие (темно = %u)\n", s_darkLevel);
-    calMsg("пороги шага 1 прочитаны, датчик в стандартном отчёте");
-    calMsg("3. войти и ходить внутри %lu с%s; LED зелёный, последние %lu с не горит", (unsigned long)CAL_PRESENCE_S,
 #ifdef NIGHT_LIGHT
-           s_cal.ldrInputMode == LDR_NONE ? "" : ", включить свет в ванной",
+    LOG("Калибровка, шаг 2: присутствие\n");
 #else
-           "",
+    LOG("Калибровка, шаг 2: присутствие (темно = %u)\n", s_darkLevel);
 #endif
+    calMsg("пороги шага 1 прочитаны, датчик в стандартном отчёте");
+#ifdef NIGHT_LIGHT
+    calMsg("3. войти и ходить внутри %lu с; LED зелёный, ночник горит", (unsigned long)CAL_PRESENCE_S);
+#else
+    calMsg("3. войти и ходить внутри %lu с; LED зелёный, последние %lu с не горит", (unsigned long)CAL_PRESENCE_S,
            (unsigned long)(CAL_LIGHT_WINDOW_MS / 1000));
+#endif
     setLamp(true);   // свет шага 2 - сигнал «войти»; лампа 230 В - и замер «лампа горит»
     boardLed(Led::Green);
     memset(s_energyMax, 0, sizeof(s_energyMax));
@@ -551,14 +548,20 @@ static void countReport(const LdReport& r) {
 }
 
 static void finishCalibration() {
-    const uint16_t lit = s_lightCount ? (uint16_t)(s_lightSum / s_lightCount) : s_darkLevel;
     for (uint8_t g = 0; g < SENSOR_GATES; g++) {
         LOG("ворота %2u: порог %lu, энергия макс %lu, попаданий %u\n", g, (unsigned long)s_trig[g],
             (unsigned long)s_energyMax[g], s_gateHits[g]);
     }
+#ifdef NIGHT_LIGHT
+    LOG("кадров %u, с человеком %u\n", s_frames, s_presentFrames);
+    calMsg("отчётов датчика %u (нужно >= %u), с человеком %u (нужно >= %u %%)", s_frames, CAL_MIN_FRAMES,
+           s_presentFrames, CAL_PRESENT_PCT);
+#else
+    const uint16_t lit = s_lightCount ? (uint16_t)(s_lightSum / s_lightCount) : s_darkLevel;
     LOG("кадров %u, с человеком %u; свет: темно %u, лампа %u\n", s_frames, s_presentFrames, s_darkLevel, lit);
     calMsg("отчётов датчика %u (нужно >= %u), с человеком %u (нужно >= %u %%); свет: темно %u, светло %u",
            s_frames, CAL_MIN_FRAMES, s_presentFrames, CAL_PRESENT_PCT, s_darkLevel, lit);
+#endif
 
     if (s_frames < CAL_MIN_FRAMES) {
         fail("нет отчётов датчика");
@@ -568,12 +571,14 @@ static void finishCalibration() {
         fail("датчик плохо видит человека");
         return;
     }
+#ifndef NIGHT_LIGHT
     const bool noLdr = s_cal.ldrInputMode == LDR_NONE;   // работа без фоторезистора - свет не проверять
     const uint16_t diff = lit > s_darkLevel ? lit - s_darkLevel : s_darkLevel - lit;
     if (!noLdr && diff < LIGHT_MIN_DIFF) {
         fail("фоторезистор не видит лампу");
         return;
     }
+#endif
 
     // Граница комнаты: самые дальние ворота, где энергия человека выше порога в >= CAL_GATE_HIT_PCT кадров.
     // Параметр «дальние ворота» 1..16 (табл. 2-2), ворота 0..15: g + 1 - не меньше ворот g.
@@ -586,50 +591,19 @@ static void finishCalibration() {
     }
     LOG("дальние ворота: %u\n", farGate);
 
-    Calib c;
-    c.magic = CALIB_MAGIC;
-    c.version = CALIB_VERSION;
+    Calib c = s_cal;   // перекалибровка уровни, порог перегрева, задержку, частоты и прочие настройки не сбрасывает
     memcpy(c.trig, s_trig, sizeof(c.trig));
     c.farGate = farGate;
-    c.lightThreshold = noLdr ? s_cal.lightThreshold : (uint16_t)((lit + s_darkLevel) / 2);
+#ifndef NIGHT_LIGHT   // свет ночника калибровка датчика не трогает - у него калибровка фоторезистора
+    c.lightThreshold = noLdr ? c.lightThreshold : (uint16_t)((lit + s_darkLevel) / 2);
     c.ldrInputMode = noLdr ? LDR_NONE : lit > s_darkLevel ? LDR_DARK_LOW : LDR_DARK_HIGH;
-    c.nightLevel = s_cal.nightLevel;   // перекалибровка уровни, порог перегрева и задержку не сбрасывает
-    c.offDelay = s_cal.offDelay;
-    memcpy(c.nightPct, s_cal.nightPct, sizeof(c.nightPct));
-    c.tempMax = s_cal.tempMax;
-    c.minOnS = s_cal.minOnS;
     c.lightDarkLevel = noLdr ? 0 : s_darkLevel;   // для проверки залипания: свет «не меняется»
     c.lightLitLevel = noLdr ? 0 : lit;
-    c.stuckMinutes = s_cal.stuckMinutes;
-    c.stuckLightPct = s_cal.stuckLightPct;
-    c.stuckDeltaDb = s_cal.stuckDeltaDb;
-    c.nightPwmHz = s_cal.nightPwmHz;
     standbyDefaults(c);
-#ifdef NIGHT_LIGHT
-    c.standbyLevel = s_cal.standbyLevel;   // выбор кнопкой и проценты уровней калибровка не сбрасывает
-    memcpy(c.standbyPct, s_cal.standbyPct, sizeof(c.standbyPct));
-    if (!noLdr && s_standbyDarkLevel[0]) {   // замеры с дежуркой были (все уровни подряд)
-        const bool rising = c.ldrInputMode == LDR_DARK_LOW;   // больше света - больше отсчёт
-        uint16_t delta[STANDBY_LEVEL_COUNT];                  // свет дежурки на фоторезисторе по уровням
-        for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
-            c.lightStandbyLevel[i] = s_standbyDarkLevel[i];
-            const int32_t add = (rising ? 1 : -1) * ((int32_t)s_standbyDarkLevel[i] - s_darkLevel);
-            delta[i] = (uint16_t)(add > 0 ? add : 0);
-        }
-        standbyThresholds(c, s_darkLevel, diff, delta);
-        calMsg("дежурка: вкл темнее %u", c.standbyOnThreshold);
-        for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
-            calMsg("дежурка %u %%: свет с ней %u, погасить светлее %u; основной свет при ней - темнее %u",
-                   c.standbyPct[i], c.lightStandbyLevel[i], c.standbyOffThreshold[i], c.lightThresholdStandby[i]);
-            if (rising ? c.standbyOffThreshold[i] >= lit : c.standbyOffThreshold[i] <= lit) {
-                calMsg("ВНИМАНИЕ: свет дежурки %u %% на фоторезисторе больше разницы «светло - темно» - при включённом "
-                       "свете в ванной она может не гаснуть (поправить sboff)", c.standbyPct[i]);
-            }
-        }
-    }
 #endif
     const bool ok = ldEnableConfig() && ldReadThresholds(LD_CMD_READ_HOLD, c.hold) &&
-                    ldWriteParams(farGate, c.offDelay) && ldSetStandardMode(false);
+                    ldWriteParams(farGate, c.offDelay, c.sensorStatusRateX10, c.sensorDistanceRateX10) &&
+                    ldSetStandardMode(false);
     ldEndConfig();
     if (!ok) {
         fail("датчик не отвечает");
@@ -866,6 +840,157 @@ static void nextStandby(uint32_t now) {
         s_cal.standbyLevel ? s_cal.standbyPct[s_cal.standbyLevel - 1] : 0);
     applyLamp();
 }
+
+// Ночник горит, а свет в ванной на максимуме (порог калибровки фоторезистора + собственный свет ночника при его
+// яркости) - погасить, несмотря на присутствие; снова загорится, когда станет темнее порога light.
+static void maxLightTick(uint32_t now) {
+    if (!s_lampOn || s_cal.lightMaxThreshold == 0 || s_cal.ldrInputMode == LDR_NONE ||
+        now - s_maxLightCheckMs < LIGHT_MAX_CHECK_MS) {
+        return;
+    }
+    s_maxLightCheckMs = now;
+    const int32_t dir = s_cal.ldrInputMode == LDR_DARK_HIGH ? -1 : 1;   // «светлее» в отсчётах АЦП: +1 или -1
+    const uint16_t threshold = clampAdc(s_cal.lightMaxThreshold +
+                                        dir * (int32_t)((uint32_t)s_cal.lightCobFullLevel * lampPercent() /
+                                                        NIGHT_PWM_RANGE));   // порог с учётом света ночника
+    const uint16_t level = boardLight();
+    if (!darker(threshold, level)) {   // не светлее порога
+        return;
+    }
+    LOG("свет %u светлее порога максимума %u - ночник выкл\n", level, threshold);
+    setLamp(false);
+    s_lightChecked = true;   // следующий замер «темно» - через LIGHT_RECHECK_MS
+    s_lightCheckMs = now;
+}
+
+// Яркость ночника на отрезке калибровки фоторезистора, %: шаг 2 - верхний уровень, затем уровни дежурки; шаг 3 -
+// выбранный уровень (как горит в работе).
+static uint8_t ldrSlotPct(uint8_t slot) {
+    if (slot == LDR_SLOT_COB) {
+        return s_cal.nightPct[NIGHT_LEVEL_COUNT - 1];
+    }
+    if (slot >= LDR_SLOT_STANDBY && slot < LDR_SLOT_MAX_WAIT) {
+        return s_cal.standbyPct[slot - LDR_SLOT_STANDBY];
+    }
+    return slot >= LDR_SLOT_MAX_WAIT ? lampPercent() : 0;
+}
+
+// Ошибка калибровки фоторезистора: датчик не трогали - в датчик пишутся прежние настройки (startResult).
+static void ldrFail(const char* reason) {
+    LOG("Калибровка фоторезистора: ОШИБКА - %s\n", reason);
+    calMsg("фоторезистор: ОШИБКА - %s; LED %u раз красным", reason, CAL_FAIL_FLASHES);
+    setLamp(false);
+    startResult(false);
+}
+
+// Калибровка фоторезистора (из шага 0 калибровки, повторным нажатием): отрезки LdrSlot по таймеру.
+static void startLdrCalibration(uint32_t now) {
+    LOG("Калибровка фоторезистора\n");
+    if (s_cal.ldrInputMode == LDR_NONE) {
+        ldrFail("фоторезистора нет (ldr 0)");
+        return;
+    }
+    memset(s_ldrSum, 0, sizeof(s_ldrSum));
+    memset(s_ldrCount, 0, sizeof(s_ldrCount));
+    s_ldrSlot = LDR_SLOT_COUNT;   // индикатор и ночник выставит первый проход
+    s_lightStepMs = now - CAL_LIGHT_STEP_MS;
+    s_mode = Mode::CalLdr;
+    s_phaseMs = now;
+}
+
+// Конец калибровки фоторезистора. Свет ночника на фоторезисторе - пропорционально яркости (пересчёт с верхнего
+// уровня; оценка: фоторезистор нелинеен). Свет в ванной на максимуме - замер шага 3 без света ночника.
+static void finishLdrCalibration() {
+    uint16_t level[LDR_SLOT_COUNT];   // средний свет по отрезкам, отсчёты АЦП (отрезки ожидания - 0)
+    for (uint8_t i = 0; i < LDR_SLOT_COUNT; i++) {
+        level[i] = s_ldrCount[i] ? (uint16_t)(s_ldrSum[i] / s_ldrCount[i]) : 0;
+    }
+    const uint16_t dark = level[LDR_SLOT_DARK];        // темно
+    const uint16_t maxLit = level[LDR_SLOT_MAX];       // свет в ванной на максимуме + ночник
+    const uint8_t topPct = s_cal.nightPct[NIGHT_LEVEL_COUNT - 1];   // яркость шага 2, %
+    const uint8_t litPct = lampPercent();                           // яркость шага 3, %
+    setLamp(false);
+    calMsg("свет: темно %u, ночник %u %% - %u, свет на максимуме с ночником %u %% - %u", dark, topPct,
+           level[LDR_SLOT_COB], litPct, maxLit);
+    Calib c = s_cal;
+    const int32_t dir = maxLit > dark ? 1 : -1;   // «светлее» в отсчётах АЦП: +1 или -1
+    c.ldrInputMode = dir > 0 ? LDR_DARK_LOW : LDR_DARK_HIGH;
+    const int32_t cob = dir * ((int32_t)level[LDR_SLOT_COB] - dark);   // свет ночника на верхнем уровне
+    c.lightCobFullLevel = cob > 0 ? clampAdc(cob * (int32_t)NIGHT_PWM_RANGE / topPct) : 0;
+    const int32_t lit = maxLit - dir * (int32_t)((uint32_t)c.lightCobFullLevel * litPct / NIGHT_PWM_RANGE);   // свет
+                                                                         // в ванной на максимуме без ночника
+    const int32_t span = dir * (lit - dark);   // «светло - темно», отсчёты АЦП
+    if (span < LIGHT_MIN_DIFF) {
+        ldrFail("фоторезистор не видит свет в ванной");
+        return;
+    }
+    c.lightDarkLevel = dark;
+    c.lightLitLevel = (uint16_t)lit;
+    c.lightThreshold = (uint16_t)((lit + dark) / 2);
+    c.lightMaxThreshold = clampAdc(lit - dir * span * LIGHT_MAX_MARGIN_PCT / 100);
+    uint16_t delta[STANDBY_LEVEL_COUNT];   // свет дежурки на фоторезисторе по уровням
+    for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
+        c.lightStandbyLevel[i] = level[LDR_SLOT_STANDBY + i];
+        const int32_t add = dir * ((int32_t)c.lightStandbyLevel[i] - dark);
+        delta[i] = (uint16_t)(add > 0 ? add : 0);
+    }
+    standbyThresholds(c, dark, (uint16_t)span, delta);
+    calMsg("свет в ванной на максимуме без ночника %u; light %u; ночник гаснет светлее %u + его свет %u x яркость / "
+           "100", c.lightLitLevel, c.lightThreshold, c.lightMaxThreshold, c.lightCobFullLevel);
+    calMsg("дежурка: вкл темнее %u", c.standbyOnThreshold);
+    for (uint8_t i = 0; i < STANDBY_LEVEL_COUNT; i++) {
+        calMsg("дежурка %u %%: свет с ней %u, погасить светлее %u; основной свет при ней - темнее %u",
+               c.standbyPct[i], c.lightStandbyLevel[i], c.standbyOffThreshold[i], c.lightThresholdStandby[i]);
+        if (dir > 0 ? c.standbyOffThreshold[i] >= lit : c.standbyOffThreshold[i] <= lit) {
+            calMsg("ВНИМАНИЕ: свет дежурки %u %% на фоторезисторе больше разницы «светло - темно» - при включённом "
+                   "свете в ванной она может не гаснуть (поправить sboff)", c.standbyPct[i]);
+        }
+    }
+    s_cal = c;
+    boardSave(s_cal);
+    LOG("Калибровка фоторезистора сохранена\n");
+    calMsg("фоторезистор: завершена успешно; LED красный / синий / зелёный");
+    s_lightChecked = false;
+    startResult(true);
+}
+
+// Калибровка фоторезистора: отрезок по времени; на новом отрезке - индикатор, ночник, сообщение; замеры - на отрезках
+// замера после CAL_LIGHT_SETTLE_MS.
+static void ldrCalTick(uint32_t now) {
+    uint32_t t = now - s_phaseMs;   // после цикла - мс от начала отрезка
+    uint8_t slot = 0;               // текущий отрезок
+    while (slot < LDR_SLOT_COUNT && t >= ldrSlotMs(slot)) {
+        t -= ldrSlotMs(slot);
+        slot++;
+    }
+    if (slot == LDR_SLOT_COUNT) {
+        finishLdrCalibration();
+        return;
+    }
+    const bool wait = slot == LDR_SLOT_DARK_WAIT || slot == LDR_SLOT_MAX_WAIT;   // отрезок ожидания, без замеров
+    if (slot != s_ldrSlot) {
+        s_ldrSlot = slot;
+        boardLed(slot == LDR_SLOT_DARK_WAIT ? Led::LdrDarkWait : slot == LDR_SLOT_MAX_WAIT ? Led::LdrMaxWait : Led::Off);
+        boardLamp(ldrSlotPct(slot));
+        if (slot == LDR_SLOT_DARK_WAIT) {
+            calMsg("фоторезистор, 1. %lu с - выключить свет в ванной; LED мигает синим",
+                   (unsigned long)(LDR_DARK_WAIT_MS / 1000));
+        } else if (slot == LDR_SLOT_COB) {
+            calMsg("фоторезистор, 2. замер света ночника: %u %%, затем дежурка, по %lu с", ldrSlotPct(slot),
+                   (unsigned long)(CAL_STANDBY_WINDOW_MS / 1000));
+        } else if (slot == LDR_SLOT_MAX_WAIT) {
+            calMsg("фоторезистор, 3. %lu с - включить свет в ванной на максимум; LED мигает белым, ночник %u %%",
+                   (unsigned long)(LDR_MAX_WAIT_MS / 1000), ldrSlotPct(slot));
+        } else if (slot == LDR_SLOT_DARK || slot == LDR_SLOT_MAX) {
+            calMsg("фоторезистор: замер %lu с, LED не горит", (unsigned long)(CAL_LIGHT_WINDOW_MS / 1000));
+        }
+    }
+    if (!wait && t >= CAL_LIGHT_SETTLE_MS && now - s_lightStepMs >= CAL_LIGHT_STEP_MS) {
+        s_lightStepMs = now;
+        s_ldrSum[slot] += boardLight();
+        s_ldrCount[slot]++;
+    }
+}
 #endif
 
 // Короткое нажатие (пользователь). Лампа 230 В: включить, как по датчику (свет не проверяется - включили рукой),
@@ -1002,6 +1127,11 @@ static void buttonTick(uint32_t now) {
             s_pressStage = 1;
             s_setupFlashOn = true;
             boardLed(Led::Blue);
+#ifdef NIGHT_LIGHT
+        } else if (s_pressStage == 0 && held >= LDR_CAL_PRESS_MS && s_mode == Mode::CalLeave) {
+            s_pressStage = 1;   // отпускание ничего не делает; удержание CAL_PRESS_MS - снова калибровка датчика
+            startLdrCalibration(now);
+#endif
         }
         return;
     }
@@ -1031,15 +1161,14 @@ static void buttonTick(uint32_t now) {
     }
 }
 
-// Калибровка из флеш; версии 6-8 переводятся в текущую без потери калибровки: недостающие поля (за старой
+// Калибровка из флеш; версии 6-10 переводятся в текущую без потери калибровки: недостающие поля (за старой
 // структурой во флеш - мусор) - по умолчанию; у версии 8 уровень и проценты дежурки те же, пороги - заново от света.
 static bool loadCalib() {
     if (boardLoad(s_cal)) {
         return true;
     }
     const uint16_t v = s_cal.version;   // версия во флеш
-    if (s_cal.magic != CALIB_MAGIC ||
-        (v != CALIB_VERSION_NO_PWM && v != CALIB_VERSION_NO_STANDBY && v != CALIB_VERSION_ONE_STANDBY)) {
+    if (s_cal.magic != CALIB_MAGIC || v < CALIB_VERSION_NO_PWM || v > CALIB_VERSION_NO_LIGHT_MAX) {
         return false;
     }
     if (v == CALIB_VERSION_NO_PWM) {
@@ -1047,9 +1176,14 @@ static bool loadCalib() {
     }
     if (v == CALIB_VERSION_ONE_STANDBY) {
         standbyFromLight(s_cal);
-    } else {
+    } else if (v < CALIB_VERSION_ONE_STANDBY) {
         standbyDefaults(s_cal);
     }
+    if (v <= CALIB_VERSION_NO_RATES) {
+        sensorRateDefaults(s_cal);
+    }
+    s_cal.lightMaxThreshold = 0;   // порога «свет на максимуме» не было - не проверять до калибровки фоторезистора
+    s_cal.lightCobFullLevel = 0;
     s_cal.version = CALIB_VERSION;
     boardSave(s_cal);
     return true;
@@ -1096,6 +1230,7 @@ void loop() {
         normalTick(now);
         stuckCheckTick(now);
 #ifdef NIGHT_LIGHT
+        maxLightTick(now);
         tempTick(now);
         standbyTick(now);
 #endif
@@ -1104,6 +1239,7 @@ void loop() {
     case Mode::Stuck:   // лампа - по энергии ворот, выход - OT2 = 0 или калибровка
         stuckTick(now);
 #ifdef NIGHT_LIGHT
+        maxLightTick(now);
         tempTick(now);
         standbyTick(now);
 #endif
@@ -1111,6 +1247,7 @@ void loop() {
     case Mode::SetDelay:   // лампа работает как обычно
         normalTick(now);
 #ifdef NIGHT_LIGHT
+        maxLightTick(now);
         tempTick(now);
         standbyTick(now);
 #endif
@@ -1131,6 +1268,10 @@ void loop() {
         }
         boardSleep(TICK_MS, true);   // идёт ШИМ - boardSleep сам спит без остановки тактов
         return;
+    case Mode::CalLdr:   // датчик не слушаем
+        ldrCalTick(now);
+        boardSleep(TICK_MS, true);
+        return;
 #endif
     case Mode::CalLeave:
         if (now - s_phaseMs >= CAL_LEAVE_S * 1000) {
@@ -1139,7 +1280,9 @@ void loop() {
         boardSleep(TICK_MS, true);   // датчик ещё не слушаем
         return;
     case Mode::CalAbsence:
+#ifndef NIGHT_LIGHT
         sampleLight(now, (CAL_SCAN_S + CAL_SCAN_MARGIN_S) * 1000);
+#endif
         while (ldPoll(r)) {
             s_scanReports++;
             if (r.type == 3) {
@@ -1165,7 +1308,9 @@ void loop() {
             }
             break;
         }
+#ifndef NIGHT_LIGHT
         sampleLight(now, CAL_PRESENCE_S * 1000);
+#endif
         while (ldPoll(r)) {
             countReport(r);
         }

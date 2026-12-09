@@ -219,9 +219,10 @@ void boardLed(Led led) {
     s_ledMode = led;
     s_ledLit = (led != Led::Off);
     s_ledToggleMs = millis();
-    const bool white = led == Led::StuckFlash;   // залипание: белый (все три цвета)
+    const bool white = led == Led::StuckFlash || led == Led::LdrMaxWait;   // белый (все три цвета)
     ledShow(led == Led::Red || led == Led::CalLeave || led == Led::NoSensor || led == Led::SupplyFault || white ?
-            LED_LEVEL : 0, led == Led::Green || white ? LED_LEVEL : 0, led == Led::Blue || white ? LED_LEVEL : 0);
+            LED_LEVEL : 0, led == Led::Green || white ? LED_LEVEL : 0,
+            led == Led::Blue || led == Led::LdrDarkWait || white ? LED_LEVEL : 0);
 }
 
 void boardLedTick(uint32_t now) {
@@ -236,14 +237,18 @@ void boardLedTick(uint32_t now) {
         return;
     }
     const uint32_t half = s_ledMode == Led::SupplyFault ? LED_SUPPLY_FAULT_MS : LED_BLINK_MS;
-    if ((s_ledMode != Led::NoSensor && s_ledMode != Led::SupplyFault && s_ledMode != Led::CalLeave) ||
+    if ((s_ledMode != Led::NoSensor && s_ledMode != Led::SupplyFault && s_ledMode != Led::CalLeave &&
+         s_ledMode != Led::LdrDarkWait && s_ledMode != Led::LdrMaxWait) ||
         now - s_ledToggleMs < half) {
         return;
     }
     s_ledToggleMs = now;
     s_ledLit = !s_ledLit;
     const bool green = s_ledMode == Led::CalLeave && !s_ledLit;   // пауза: красный / зелёный по очереди
-    ledShow(s_ledLit ? LED_LEVEL : 0, green ? LED_LEVEL : 0);
+    const bool white = s_ledMode == Led::LdrMaxWait;               // калибровка фоторезистора: белый
+    const bool blue = s_ledMode == Led::LdrDarkWait;               // калибровка фоторезистора: синий
+    const uint8_t v = s_ledLit ? LED_LEVEL : 0;                    // яркость горящих цветов
+    ledShow(blue ? 0 : v, green ? LED_LEVEL : white ? v : 0, blue || white ? v : 0);
 }
 
 Stream& boardSensorBegin() {

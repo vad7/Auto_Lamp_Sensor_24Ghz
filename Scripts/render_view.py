@@ -1,6 +1,7 @@
 # Вид ночника снаружи (VTK, без окна) - картинки для Readme: корпус, крышка, кнопка BOOT, рассеиватель - из
-# Scripts/enclosure.py; ночник горит: рассеиватель светится сам, на стене за корпусом - тёплый ореол над окном COB.
-#   python Scripts/render_view.py  ->  Images/render_34.png (3/4 сверху справа)
+# Scripts/enclosure.py; рассеиватель и тёплый ореол на стене видны снизу.
+#   python Scripts/render_view.py  ->  Images/render_34.png (3/4 снизу справа)
+#   python Scripts/render_view.py --semi  ->  Images/render_semi_34.png (3/4 снизу справа)
 # Система координат - как в enclosure.py: X вправо, Y вверх, Z к зрителю, лицо крышки Z = 0, основание - Z = -D.
 import math
 import os
@@ -17,6 +18,8 @@ IMG_W, IMG_H = 1200, 900                                  # размер кар�
 TESS_TOL, TESS_ANG = 0.05, 0.2                            # точность сетки: мм, рад
 FEATURE_DEG = 30                                          # нормали: острее - ребро (без сглаживания)
 VIEW_ANGLE = 22                                           # угол обзора камеры, °
+FRAME_HALF_HEIGHT = max(E.W, E.H)                         # полувысота кадра в плоскости фокуса, мм
+VIEW_ABOVE_BASE = E.H * 0.3                               # высота фокуса над дном корпуса, мм
 COL_CASE = (0.93, 0.92, 0.89)                             # ABS белый
 COL_GLOW = (1.00, 0.84, 0.52)                             # свет COB через рассеиватель (тёплый белый)
 COL_WALL = (0.20, 0.20, 0.23)                             # стена ночью
@@ -28,10 +31,8 @@ WALL_PX_MM = 4                                            # текстура с�
 WALL_X = 3.5                                              # стена: полуширина в ширинах корпуса (край - вне кадра)
 WALL_Y = (-3.5, 3.0)                                      # стена: низ и верх в высотах корпуса от центра
 CASE_LIGHT = 0.55                                         # общий свет сцены (ночь - тусклее дневного)
-# виды: имя файла, направление на камеру от центра кадра, запас кадра (1 - габарит во весь кадр по высоте)
-VIEWS = [("render_34.png", (0.6, 0.45, 1.0), 2.0)]
 CROP_SIDE = 0.12                                          # обрезка пустых полей слева и справа, доля ширины кадра
-CROP_BOTTOM = 0.14                                        # обрезка пустого поля снизу, доля высоты кадра
+CROP_TOP = 0.14                                           # обрезка пустого поля сверху, доля высоты кадра
 
 
 def poly_of(shape):
@@ -67,31 +68,31 @@ def actor_of(pd, color, spec=0.25, lit=True):
     return a
 
 
-def wall_texture(path, x0, x1, y0, y1):
-    """Стена с ореолом: яркость спадает вверх от верха корпуса и в стороны от окна COB."""
+def wall_texture(path, x0, x1, y0, y1, edge_y, direction, half_window):
+    """Стена с ореолом вдоль направления света от окна COB."""
     w, h = int((x1 - x0) * WALL_PX_MM), int((y1 - y0) * WALL_PX_MM)
-    top = E.H / 2
     im = Image.new("RGB", (w, h))
     px = im.load()
     for j in range(h):
         y = y1 - (j + 0.5) / WALL_PX_MM                   # строка 0 - верх картинки
-        dy = y - top
+        dy = (y - edge_y) * direction
         fy = math.exp(-dy / GLOW_UP) if dy >= 0 else math.exp(dy / GLOW_BELOW)
         for i in range(w):
             x = x0 + (i + 0.5) / WALL_PX_MM
-            dx = max(0.0, abs(x) - E.WIN_HALF)
+            dx = max(0.0, abs(x) - half_window)
             g = fy * math.exp(-dx * dx / (2 * GLOW_SIDE * GLOW_SIDE))
             px[i, j] = tuple(int(255 * min(1.0, c * (1 - g) + gc * g)) for c, gc in zip(COL_WALL, COL_GLOW))
     im.save(path)
 
 
-def wall_actor():
+def wall_actor(edge_y, direction, half_window, depth, semi):
     x0, x1 = -WALL_X * E.W, WALL_X * E.W
-    y0, y1 = WALL_Y[0] * E.H, WALL_Y[1] * E.H
+    wall_height = half_window * 2 if semi else E.H
+    y0, y1 = WALL_Y[0] * wall_height, WALL_Y[1] * wall_height
     os.makedirs(WORK_PNG, exist_ok=True)
-    tex_png = os.path.join(WORK_PNG, "render_wall.png")
-    wall_texture(tex_png, x0, x1, y0, y1)
-    z = -E.D - 0.05
+    tex_png = os.path.join(WORK_PNG, "render_wall_semi.png" if semi else "render_wall.png")
+    wall_texture(tex_png, x0, x1, y0, y1, edge_y, direction, half_window)
+    z = -depth - 0.05
     pl = vtk.vtkPlaneSource()
     pl.SetOrigin(x0, y0, z)
     pl.SetPoint1(x1, y0, z)
@@ -110,60 +111,76 @@ def wall_actor():
     return a
 
 
-def glow_light():
+def glow_light(edge_y, direction, depth):
     """Тёплый свет от рассеивателя: подсвечивает верх корпуса и кромки."""
     lt = vtk.vtkLight()
     lt.SetPositional(True)
-    lt.SetPosition(0, E.H / 2 + 3, -E.D / 2)
-    lt.SetFocalPoint(0, E.H / 2 + 40, -E.D / 2)
+    lt.SetPosition(0, edge_y + direction * 3, -depth / 2)
+    lt.SetFocalPoint(0, edge_y + direction * 40, -depth / 2)
     lt.SetConeAngle(80)
     lt.SetColor(*COL_GLOW)
     lt.SetIntensity(0.8)
     return lt
 
 
-def main():
+def main(semi=False):
     print("модель корпуса...")
     ren = vtk.vtkRenderer()
     ren.SetBackground(*COL_BG)
-    for shape in (E.make_body(), E.make_cover(), E.make_button()):
-        ren.AddActor(actor_of(poly_of(shape), COL_CASE))
-    ren.AddActor(actor_of(poly_of(E.make_diffuser()), COL_GLOW, spec=0.0, lit=False))
-    ren.AddActor(wall_actor())
+    if semi:
+        import enclosure_semi as model
+        case = (model.make_shell(), model.make_plate(), model.make_button())
+        edge_y, direction, depth, half_window = 0, -1, model.D, model.WIN_HALF
+        name = "render_semi_34.png"
+    else:
+        model = E
+        case = (E.make_body(), E.make_cover(), E.make_button())
+        edge_y, direction, depth, half_window = -E.H / 2, -1, E.D, E.WIN_HALF
+        name = "render_34.png"
+    actors = [actor_of(poly_of(shape), COL_CASE) for shape in case]
+    actors.append(actor_of(poly_of(model.make_diffuser()), COL_GLOW, spec=0.0, lit=False))
+    for actor in actors:
+        if not semi:
+            actor.RotateZ(180)  # положение на стене, COB вниз
+        ren.AddActor(actor)
+    ren.AddActor(wall_actor(edge_y, direction, half_window, depth, semi))
     kit = vtk.vtkLightKit()
     kit.SetKeyLightIntensity(CASE_LIGHT)
     kit.AddLightsToRenderer(ren)
-    ren.AddLight(glow_light())
+    ren.AddLight(glow_light(edge_y, direction, depth))
     win = vtk.vtkRenderWindow()
     win.SetOffScreenRendering(1)
     win.SetSize(IMG_W, IMG_H)
     win.SetMultiSamples(8)
     win.AddRenderer(ren)
-    cx, cy, cz, size = 0.0, E.H * 0.2, -E.D / 2, max(E.W, E.H)   # центр кадра чуть выше корпуса - видно ореол
+    cx, cy, cz = 0.0, edge_y + VIEW_ABOVE_BASE, -depth / 2
     os.makedirs(OUT_DIR, exist_ok=True)
-    for name, (dx, dy, dz), margin in VIEWS:
-        ln = (dx * dx + dy * dy + dz * dz) ** 0.5
-        k = margin * 0.5 / math.tan(math.radians(VIEW_ANGLE / 2))
-        cam = ren.GetActiveCamera()
-        cam.SetFocalPoint(cx, cy, cz)
-        cam.SetPosition(cx + dx / ln * size * k, cy + dy / ln * size * k, cz + dz / ln * size * k)
-        cam.SetViewUp(0, 1, 0)
-        cam.SetViewAngle(VIEW_ANGLE)
-        ren.ResetCameraClippingRange()
-        win.Render()
-        grab = vtk.vtkWindowToImageFilter()
-        grab.SetInput(win)
-        grab.Update()
-        wr = vtk.vtkPNGWriter()
-        p = os.path.join(OUT_DIR, name)
-        wr.SetFileName(p)
-        wr.SetInputConnection(grab.GetOutputPort())
-        wr.Write()
-        im = Image.open(p)
+    dx, dy, dz = 0.6, direction * 0.45, 1.0
+    distance = FRAME_HALF_HEIGHT / math.tan(math.radians(VIEW_ANGLE / 2)) / math.hypot(dx, dy, dz)
+    cam = ren.GetActiveCamera()
+    cam.SetFocalPoint(cx, cy, cz)
+    cam.SetPosition(cx + dx * distance, cy + dy * distance, cz + dz * distance)
+    cam.SetViewUp(0, 1, 0)
+    cam.SetViewAngle(VIEW_ANGLE)
+    ren.ResetCameraClippingRange()
+    win.Render()
+    grab = vtk.vtkWindowToImageFilter()
+    grab.SetInput(win)
+    grab.Update()
+    wr = vtk.vtkPNGWriter()
+    p = os.path.join(OUT_DIR, name)
+    wr.SetFileName(p)
+    wr.SetInputConnection(grab.GetOutputPort())
+    wr.Write()
+    with Image.open(p) as im:
         dx_px = int(CROP_SIDE * im.width)
-        im.crop((dx_px, 0, im.width - dx_px, im.height - int(CROP_BOTTOM * im.height))).save(p)
-        print(p)
+        cropped = im.crop((dx_px, int(CROP_TOP * im.height), im.width - dx_px, im.height))
+    cropped.save(p)
+    print(p)
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--semi", action="store_true", help="полукруглый корпус, свет вниз")
+    main(parser.parse_args().semi)
